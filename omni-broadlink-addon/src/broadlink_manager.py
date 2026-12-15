@@ -5,7 +5,7 @@ import time
 import json
 import os
 import requests
-import broadlink
+import broadlink_async as broadlink
 from typing import Dict, Any, Optional
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -35,7 +35,7 @@ class BroadlinkManager:
         }
         self.remotes: Dict[str, Any] = self._load_remotes()
         # Register entities in HA at startup
-        self.sync_all_ha_entities()
+        # Synchronization is performed during application startup.
 
     def _load_remotes(self) -> Dict[str, Any]:
         if os.path.exists(self.storage_path):
@@ -85,7 +85,7 @@ class BroadlinkManager:
                 }
             }
             try:
-                requests.post(f"{HA_API_URL}/states/{main_entity_id}", headers=headers, json=state_data, timeout=3)
+                requests.post(f"{HA_API_URL}/states/{main_entity_id}", headers=headers, json=state_data, timeout=3).raise_for_status()
             except Exception as e:
                 _LOGGER.debug(f"Failed to post state for {main_entity_id}: {e}")
 
@@ -103,7 +103,7 @@ class BroadlinkManager:
                     }
                 }
                 try:
-                    requests.post(f"{HA_API_URL}/states/{btn_entity_id}", headers=headers, json=btn_state_data, timeout=3)
+                    requests.post(f"{HA_API_URL}/states/{btn_entity_id}", headers=headers, json=btn_state_data, timeout=3).raise_for_status()
                 except Exception as e:
                     _LOGGER.debug(f"Failed to post button entity {btn_entity_id}: {e}")
 
@@ -137,11 +137,11 @@ class BroadlinkManager:
                     return self.discovered_devices
 
                 _LOGGER.info("Scanning for Broadlink devices on local LAN...")
-                devices = await asyncio.to_thread(broadlink.discover, timeout=3)
+                devices = await broadlink.discover(timeout=3)
                 self.discovered_devices.clear()
                 for dev in devices:
                     try:
-                        await asyncio.to_thread(dev.auth)
+                        await dev.auth()
                         mac_str = "".join(f"{b:02x}" for b in dev.mac)
                         self.discovered_devices[dev.host[0]] = {
                             "ip": dev.host[0],
@@ -163,7 +163,7 @@ class BroadlinkManager:
 
     async def start_learning(self, ip: str, mode: str = "ir"):
         if self._learning_task and not self._learning_task.done():
-            self._learning_task.cancel()
+            await self.cancel_learning()
 
         mode = (mode or "ir").lower()
         self._set_learning_state(
@@ -179,18 +179,20 @@ class BroadlinkManager:
     async def cancel_learning(self, ip: Optional[str] = None):
         if self._learning_task and not self._learning_task.done():
             self._learning_task.cancel()
-        await self._cancel_device_learning(ip)
+            await self._learning_task
+        async with self._operation_lock:
+            await self._cancel_device_learning(ip)
         self._set_learning_state("idle", mode=None, phase=None, attempts=0, last_error=None, frequency=None)
 
     async def _cancel_device_learning(self, ip: Optional[str] = None):
         try:
-            devices = await asyncio.to_thread(broadlink.discover, timeout=2)
+            devices = await broadlink.discover(timeout=2)
             for dev in devices:
                 if ip and dev.host[0] != ip:
                     continue
-                await asyncio.to_thread(dev.auth)
+                await dev.auth()
                 if hasattr(dev, "cancel_sweep_frequency"):
-                    await asyncio.to_thread(dev.cancel_sweep_frequency)
+                    await dev.cancel_sweep_frequency()
         except Exception as e:
             _LOGGER.info(f"Broadlink learning cancel ignored: {e}")
 
@@ -206,7 +208,7 @@ class BroadlinkManager:
 
     async def _learning_loop_locked(self, ip: str, mode: str):
         try:
-            devices = await asyncio.to_thread(broadlink.discover, timeout=2)
+            devices = await broadlink.discover(timeout=2)
             dev = None
             for d in devices:
                 if d.host[0] == ip:
@@ -217,17 +219,17 @@ class BroadlinkManager:
                 self._set_learning_state("error", error_msg=f"Dispositivo con IP {ip} no encontrado en la red.")
                 return
 
-            await asyncio.to_thread(dev.auth)
+            await dev.auth()
 
             if mode == "ir":
                 _LOGGER.info(f"Iniciando aprendizaje IR en {ip}")
-                await asyncio.to_thread(dev.enter_learning)
+                await dev.enter_learning()
                 self._set_learning_state("active_learning", mode="ir", phase="ir_waiting", attempts=0, last_error=None)
 
                 for attempt in range(90):
                     await asyncio.sleep(0.5)
                     try:
-                        data = await asyncio.to_thread(dev.check_data)
+                        data = await dev.check_data()
                         if data:
                             b64_data = base64.b64encode(data).decode('utf-8')
                             self._set_learning_state(
@@ -256,7 +258,7 @@ class BroadlinkManager:
 
             elif mode == "rf":
                 _LOGGER.info(f"Iniciando barrido de frecuencia RF en {ip}")
-                await asyncio.to_thread(dev.sweep_frequency)
+                await dev.sweep_frequency()
                 self._set_learning_state("active_learning", mode="rf", phase="rf_sweep", attempts=0, last_error=None)
 
                 frequency_found = False
@@ -264,7 +266,7 @@ class BroadlinkManager:
                 for attempt in range(60):
                     await asyncio.sleep(0.5)
                     try:
-                        found, frequency = await asyncio.to_thread(dev.check_frequency)
+                        found, frequency = await dev.check_frequency()
                         if found:
                             if frequency and frequency > 0.0:
                                 frequency_found = True
@@ -306,12 +308,12 @@ class BroadlinkManager:
                     last_error=None
                 )
 
-                await asyncio.to_thread(dev.find_rf_packet, frequency)
+                await dev.find_rf_packet(frequency)
 
                 for attempt in range(90):
                     await asyncio.sleep(0.5)
                     try:
-                        data = await asyncio.to_thread(dev.check_data)
+                        data = await dev.check_data()
                         if data:
                             b64_data = base64.b64encode(data).decode('utf-8')
                             self._set_learning_state(
@@ -344,7 +346,7 @@ class BroadlinkManager:
                 freq_val = 433.92 if "433" in mode else 315.0
                 _LOGGER.info(f"Bypassing barrido RF, forzando frecuencia {freq_val} MHz en {ip}")
 
-                await asyncio.to_thread(dev.auth)
+                await dev.auth()
                 self._set_learning_state(
                     "active_learning_rf_packet",
                     mode="rf",
@@ -354,12 +356,12 @@ class BroadlinkManager:
                     last_error=None
                 )
 
-                await asyncio.to_thread(dev.find_rf_packet, freq_val)
+                await dev.find_rf_packet(freq_val)
 
                 for attempt in range(90):
                     await asyncio.sleep(0.5)
                     try:
-                        data = await asyncio.to_thread(dev.check_data)
+                        data = await dev.check_data()
                         if data:
                             b64_data = base64.b64encode(data).decode('utf-8')
                             self._set_learning_state(
@@ -422,8 +424,8 @@ class BroadlinkManager:
 
     async def send_command(self, ip: str, b64_data: str) -> bool:
         try:
-            data = base64.b64decode(b64_data)
-            devices = await asyncio.to_thread(broadlink.discover, timeout=2)
+            data = base64.b64decode(b64_data, validate=True)
+            devices = await broadlink.discover(timeout=2)
             dev = None
             for d in devices:
                 if d.host[0] == ip:
@@ -434,8 +436,8 @@ class BroadlinkManager:
                 _LOGGER.error(f"Broadlink device at IP {ip} not found for sending command.")
                 return False
 
-            await asyncio.to_thread(dev.auth)
-            await asyncio.to_thread(dev.send_data, data)
+            await dev.auth()
+            await dev.send_data(data)
             _LOGGER.info(f"Comando Broadlink enviado exitosamente a {ip}")
             return True
         except Exception as e:
