@@ -4,6 +4,8 @@ import base64
 import time
 import json
 import os
+from contextlib import suppress
+import tempfile
 import requests
 import broadlink_async as broadlink
 from typing import Dict, Any, Optional
@@ -20,6 +22,7 @@ class BroadlinkManager:
         self.storage_path = storage_path
         self.discovered_devices: Dict[str, Any] = {}
         self._operation_lock = asyncio.Lock()
+        self._learning_ip = None
         self._learning_task: Optional[asyncio.Task] = None
         self._last_scan_at = 0.0
         self._scan_ttl = 30.0
@@ -49,8 +52,12 @@ class BroadlinkManager:
     def _save_remotes(self):
         try:
             os.makedirs(os.path.dirname(self.storage_path), exist_ok=True)
-            with open(self.storage_path, "w", encoding="utf-8") as f:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(self.storage_path), delete=False) as f:
+                temporary = f.name
                 json.dump(self.remotes, f, indent=2, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temporary, self.storage_path)
             _LOGGER.info(f"Saved {len(self.remotes)} remotes to {self.storage_path}")
         except Exception as e:
             _LOGGER.error(f"Error saving remotes to {self.storage_path}: {e}")
@@ -174,14 +181,20 @@ class BroadlinkManager:
             last_error=None,
             frequency=None
         )
+        self._learning_ip = ip
         self._learning_task = asyncio.create_task(self._learning_loop(ip, mode))
 
     async def cancel_learning(self, ip: Optional[str] = None):
         if self._learning_task and not self._learning_task.done():
             self._learning_task.cancel()
-            await self._learning_task
+            with suppress(asyncio.CancelledError):
+                await self._learning_task
         async with self._operation_lock:
-            await self._cancel_device_learning(ip)
+            target = self._learning_ip or ip
+            if target:
+                await self._cancel_device_learning(target)
+        self._learning_task = None
+        self._learning_ip = None
         self._set_learning_state("idle", mode=None, phase=None, attempts=0, last_error=None, frequency=None)
 
     async def _cancel_device_learning(self, ip: Optional[str] = None):
@@ -191,8 +204,8 @@ class BroadlinkManager:
                 if ip and dev.host[0] != ip:
                     continue
                 await dev.auth()
-                if hasattr(dev, "cancel_sweep_frequency"):
-                    await dev.cancel_sweep_frequency()
+                if hasattr(dev, "cancel_learning"):
+                    await dev.cancel_learning()
         except Exception as e:
             _LOGGER.info(f"Broadlink learning cancel ignored: {e}")
 
@@ -423,6 +436,10 @@ class BroadlinkManager:
         return False
 
     async def send_command(self, ip: str, b64_data: str) -> bool:
+        async with self._operation_lock:
+            return await self._send_command_locked(ip, b64_data)
+
+    async def _send_command_locked(self, ip: str, b64_data: str) -> bool:
         try:
             data = base64.b64decode(b64_data, validate=True)
             devices = await broadlink.discover(timeout=2)
