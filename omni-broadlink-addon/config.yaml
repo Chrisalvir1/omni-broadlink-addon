@@ -9,7 +9,6 @@ ingress_port: 8000
 arch:
   - amd64
   - aarch64
-  - armv7
 homeassistant_api: true
 hassio_api: true
 options: {}

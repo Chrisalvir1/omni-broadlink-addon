@@ -1,4 +1,5 @@
 import os
+import asyncio
 import logging
 from typing import Dict, Any, Optional
 from fastapi import FastAPI, HTTPException, Request
@@ -50,6 +51,7 @@ class SendCommandRequest(BaseModel):
 async def startup_event():
     _LOGGER.info("Omni Broadlink Add-on backend started.")
     try:
+        await asyncio.to_thread(manager.sync_all_ha_entities)
         await manager.scan_devices(force=True)
     except Exception as e:
         _LOGGER.error(f"Error during startup scan: {e}")
@@ -86,7 +88,8 @@ async def save_remote(req: SaveRemoteRequest):
     if not req.name or not req.ip or not req.commands:
         raise HTTPException(status_code=400, detail="Faltan campos requeridos (name, ip, commands).")
     
-    remote = manager.save_remote(
+    remote = await asyncio.to_thread(
+        manager.save_remote,
         name=req.name,
         ip=req.ip,
         remote_type=req.type,
@@ -99,7 +102,7 @@ async def save_remote(req: SaveRemoteRequest):
 @app.post("/api/broadlink/delete")
 async def delete_remote(req: DeleteRemoteRequest):
     """Delete a saved virtual remote control."""
-    success = manager.delete_remote(req.name)
+    success = await asyncio.to_thread(manager.delete_remote, req.name)
     if not success:
         raise HTTPException(status_code=404, detail="Remote no encontrado.")
     return {"ok": True}

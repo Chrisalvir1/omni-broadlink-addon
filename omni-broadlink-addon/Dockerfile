@@ -17,11 +17,13 @@ WORKDIR /app
 
 # Install python dependencies
 RUN pip3 install --no-cache-dir --break-system-packages \
-    broadlink \
+    broadlink-async==1.4.1 \
     fastapi \
     uvicorn \
     pydantic \
     requests
+
+RUN python3 -m pip check
 
 # Copy application files
 COPY src/ /app/src/
